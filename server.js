@@ -17,6 +17,20 @@ const TWILIO_SID   = process.env.TWILIO_SID;
 const TWILIO_TOKEN = process.env.TWILIO_TOKEN;
 const TWILIO_FROM  = process.env.TWILIO_FROM;
 
+// Helper: strip markdown fences and extract JSON from Claude's response
+function extractJSON(text) {
+  if (!text) throw new Error('Empty response from Claude');
+  let cleaned = text.trim();
+  // Remove ```json ... ``` or ``` ... ``` wrappers
+  cleaned = cleaned.replace(/^```(?:json)?\s*/i, '').replace(/\s*```\s*$/, '').trim();
+  // Fallback: grab the first {...} block if there's still surrounding text
+  if (!cleaned.startsWith('{')) {
+    const match = cleaned.match(/\{[\s\S]*\}/);
+    if (match) cleaned = match[0];
+  }
+  return JSON.parse(cleaned);
+}
+
 app.get('/', (req, res) => {
   res.json({ status: 'Select Floor SMS Server running' });
 });
@@ -31,6 +45,7 @@ app.post('/send-sms', async (req, res) => {
     const message = await client.messages.create({ to, from: TWILIO_FROM, body });
     res.json({ ok: true, sid: message.sid });
   } catch (err) {
+    console.error('SMS error:', err.message);
     res.status(500).json({ ok: false, error: err.message });
   }
 });
@@ -38,6 +53,9 @@ app.post('/send-sms', async (req, res) => {
 app.post('/parse-estimate', async (req, res) => {
   const { text } = req.body;
   if (!text) return res.status(400).json({ ok: false, error: 'Missing text' });
+
+  console.log('[parse-estimate] Input:', text);
+
   try {
     const response = await fetch('https://api.anthropic.com/v1/messages', {
       method: 'POST',
@@ -51,27 +69,63 @@ app.post('/parse-estimate', async (req, res) => {
         max_tokens: 1000,
         messages: [{
           role: 'user',
-          content: `Parse this flooring estimate description and return ONLY a JSON object with no markdown:
+          content: `You are a JSON-only API. Return ONLY a raw JSON object. Do NOT wrap it in markdown code fences. Do NOT add any commentary before or after. Your entire response must be parseable by JSON.parse().
+
+Schema:
 {
-  "company": "builder company name",
-  "contact": "contact person name",
-  "phone": "phone number",
-  "email": "email if mentioned",
+  "company": "builder company name or empty string",
+  "contact": "contact person name or empty string",
+  "phone": "phone number or empty string",
+  "email": "email or empty string",
   "items": [
     {"desc": "full item description", "qty": 123.45, "price": 6.49}
   ]
 }
 
-Description: "${text}"
+Rules:
+- Extract all line items with quantities and prices
+- If a flat amount is mentioned (like "floor prep $1000"), use qty=1 and price=1000
+- Be precise with numbers
+- If a field is unknown, use an empty string (or empty array for items)
+- Return ONLY the JSON, nothing else
 
-Extract all line items with quantities and prices. If a flat amount is mentioned (like "floor prep $1000"), use qty=1 and price=1000. Be precise with numbers.`
+Description: "${text}"`
         }]
       })
     });
+
     const data = await response.json();
-    const parsed = JSON.parse(data.content?.[0]?.text || '{}');
+
+    // If Anthropic itself returned an error (bad key, rate limit, etc.)
+    if (!response.ok || data.error) {
+      console.error('[parse-estimate] Anthropic API error:', JSON.stringify(data));
+      return res.status(500).json({
+        ok: false,
+        error: data.error?.message || 'Anthropic API error',
+        details: data
+      });
+    }
+
+    const rawText = data.content?.[0]?.text || '';
+    console.log('[parse-estimate] Claude raw output:', rawText);
+
+    let parsed;
+    try {
+      parsed = extractJSON(rawText);
+    } catch (parseErr) {
+      console.error('[parse-estimate] JSON parse failed. Raw was:', rawText);
+      return res.status(500).json({
+        ok: false,
+        error: 'Could not parse Claude response as JSON',
+        raw: rawText
+      });
+    }
+
+    console.log('[parse-estimate] Parsed successfully:', JSON.stringify(parsed));
     res.json({ ok: true, data: parsed });
+
   } catch (err) {
+    console.error('[parse-estimate] Unexpected error:', err.message, err.stack);
     res.status(500).json({ ok: false, error: err.message });
   }
 });
